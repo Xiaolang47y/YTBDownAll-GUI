@@ -1109,17 +1109,24 @@ class SettingsWindow(tk.Toplevel):
             self.download_log_dir_var.set(path)
     
     def _create_env_page(self, parent, component, description, path_key, optional=False):
-        """创建环境检测页面"""
+        """创建环境检测页面（不再自动把检测到的路径填入输入框）"""
         frame_info = {"result_label": None, "path_var": None}
-        
+
+        # 配置项映射
+        config_key_map = {
+            "yt": "yt_dlp_path",
+            "ff": "ffmpeg_path",
+            "deno": "deno_path"
+        }
+
         ttk.Label(parent, text=description, font=("", 10)).pack(pady=5)
-        
+
         # 检测结果
         result_frame = ttk.Frame(parent)
         result_frame.pack(fill=tk.X, pady=10)
-        
+
         ttk.Label(result_frame, text=f"{component}: ", font=("", 10)).pack(side=tk.LEFT)
-        
+
         # 检测组件
         check_func = {
             "yt-dlp": EnvChecker.check_yt_dlp,
@@ -1127,7 +1134,7 @@ class SettingsWindow(tk.Toplevel):
             "deno": EnvChecker.check_deno,
             "python3": EnvChecker.check_python
         }.get(component, lambda: None)
-        
+
         result = check_func()
         if result:
             result_text = f"✓ 已找到 ({result})" if component != "python3" else f"✓ {result}"
@@ -1135,25 +1142,28 @@ class SettingsWindow(tk.Toplevel):
         else:
             result_text = "✗ 未找到" + (" (可选，但建议安装)" if optional else "")
             result_color = "red" if not optional else "orange"
-        
+
         frame_info["result_label"] = ttk.Label(result_frame, text=result_text, foreground=result_color)
         frame_info["result_label"].pack(side=tk.LEFT, padx=5)
-        
+
         # 安装按钮
-        ttk.Button(result_frame, text="安装", 
+        ttk.Button(result_frame, text="安装",
                   command=lambda: self._install_component(component, frame_info["result_label"], optional)).pack(side=tk.LEFT, padx=5)
-        
-        # 手动指定路径（仅 yt-dlp 和 ffmpeg）
+
+        # 手动指定路径（从配置读取，不再自动填充检测结果）
         if path_key:
             path_frame = ttk.LabelFrame(parent, text="手动指定路径 (可选)")
             path_frame.pack(fill=tk.X, pady=10)
-            
-            frame_info["path_var"] = tk.StringVar(value=result or "")
+
+            config_key = config_key_map.get(path_key, "")
+            saved_path = self.config_manager.get(config_key, "") if config_key else ""
+            frame_info["path_var"] = tk.StringVar(value=saved_path)
+            frame_info["config_key"] = config_key
             path_entry = ttk.Entry(path_frame, textvariable=frame_info["path_var"], width=50)
             path_entry.pack(side=tk.LEFT, padx=5, pady=5)
-            ttk.Button(path_frame, text="浏览", 
+            ttk.Button(path_frame, text="浏览",
                       command=lambda: self._browse_env_path(frame_info["path_var"])).pack(side=tk.LEFT, padx=5, pady=5)
-        
+
         frame_info["component"] = component
         return frame_info
     
@@ -1225,32 +1235,28 @@ class SettingsWindow(tk.Toplevel):
             path_var.set(path)
     
     def refresh_all_env(self):
-        """重新检测所有环境"""
+        """重新检测所有环境（只更新检测结果，不覆盖手动输入的路径）"""
         # 刷新 yt-dlp
         yt_result = EnvChecker.check_yt_dlp()
         if yt_result:
             self.yt_env_frame["result_label"].config(text=f"✓ 已找到 ({yt_result})", foreground="green")
-            if self.yt_env_frame.get("path_var"):
-                self.yt_env_frame["path_var"].set(yt_result)
         else:
             self.yt_env_frame["result_label"].config(text="✗ 未找到", foreground="red")
-        
+
         # 刷新 ffmpeg
         ff_result = EnvChecker.check_ffmpeg()
         if ff_result:
             self.ff_env_frame["result_label"].config(text=f"✓ 已找到 ({ff_result})", foreground="green")
-            if self.ff_env_frame.get("path_var"):
-                self.ff_env_frame["path_var"].set(ff_result)
         else:
             self.ff_env_frame["result_label"].config(text="✗ 未找到", foreground="red")
-        
+
         # 刷新 deno
         deno_result = EnvChecker.check_deno()
         if deno_result:
             self.deno_env_frame["result_label"].config(text=f"✓ 已找到 ({deno_result})", foreground="green")
         else:
             self.deno_env_frame["result_label"].config(text="✗ 未找到 (可选，但建议安装)", foreground="orange")
-        
+
         # 刷新 Python
         py_result = EnvChecker.check_python()
         if py_result:
@@ -1294,12 +1300,13 @@ class SettingsWindow(tk.Toplevel):
         selected_langs = [code for code, var in self.lang_vars.items() if var.get()]
         self.config_manager.set("default_sub_langs", selected_langs)
         
-        # 保存环境路径
-        if self.yt_env_frame.get("path_var"):
-            self.config_manager.set("yt_dlp_path", self.yt_env_frame["path_var"].get())
-        if self.ff_env_frame.get("path_var"):
-            self.config_manager.set("ffmpeg_path", self.ff_env_frame["path_var"].get())
-        
+        # 保存环境路径（yt-dlp / ffmpeg / deno）
+        for frame in (self.yt_env_frame, self.ff_env_frame, self.deno_env_frame):
+            path_var = frame.get("path_var")
+            config_key = frame.get("config_key")
+            if path_var and config_key:
+                self.config_manager.set(config_key, path_var.get())
+
         self.config_manager.save()
         messagebox.showinfo("成功", "设置已保存", parent=self)
         self.destroy()
@@ -1642,6 +1649,11 @@ class ProgressWindow(tk.Toplevel):
             cmd.extend(["--cookies-from-browser", "chrome"])
         
         cmd.extend(["--retries", "infinite", "--fragment-retries", "infinite", "--sleep-interval", "3", "--progress"])
+        
+        # YouTube 现在需要远程 JS 挑战求解器才能获取视频格式
+        lowered_url = url.lower()
+        if "youtube.com" in lowered_url or "youtu.be" in lowered_url:
+            cmd.extend(["--remote-components", "ejs:github"])
         
         if force:
             # 强制覆盖已有文件，确保重试真正重新下载
