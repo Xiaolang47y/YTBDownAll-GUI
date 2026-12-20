@@ -8,6 +8,8 @@ YouTube 万能下载器 GUI 版本
 import os
 import sys
 import json
+import shutil
+import tempfile
 import subprocess
 import threading
 import tkinter as tk
@@ -208,48 +210,302 @@ def map_sub_langs_for_url(url, sub_langs):
     return sub_langs
 
 
+def normalize_lang_code(code):
+    """规范化语言代码，便于比较（大小写、下划线、区域后缀）"""
+    return (code or "").strip().replace("_", "-").lower()
+
+
+def subtitle_match_score(requested, key, original_lang=None):
+    """计算请求语言与可用字幕语言键的匹配分数，越小越优先，None 表示不匹配"""
+    req = normalize_lang_code(requested)
+    lang_key = normalize_lang_code(key)
+    if not req or not lang_key:
+        return None
+    if lang_key == req:
+        return 0
+    # 请求 en，可用 en-US / en-orig / zh-Hans-en 等
+    if lang_key.startswith(req + "-"):
+        suffix = lang_key[len(req) + 1:]
+        if suffix == "orig":
+            return 1
+        if original_lang and suffix == normalize_lang_code(original_lang):
+            return 1
+        if len(suffix) <= 3 and "-" not in suffix:
+            # 区域变体，如 en-US、pt-BR
+            return 2
+        # 自动翻译轨道，如 zh-Hans-en（由 en 翻译而来）
+        return 3
+    # 请求 en-US，可用 en
+    if req.startswith(lang_key + "-"):
+        return 4
+    return None
+
+
+def pick_best_subtitle_key(requested, keys, original_lang=None):
+    """从可用字幕语言键中为请求语言挑选最合适的一个"""
+    scored = []
+    for key in keys:
+        score = subtitle_match_score(requested, key, original_lang)
+        if score is not None:
+            scored.append((score, len(key), key))
+    if not scored:
+        return None
+    scored.sort()
+    return scored[0][2]
+
+
+def build_subtitle_plan(requested_langs, info):
+    """根据视频元数据为每个请求语言解析实际可用的字幕轨道
+
+    返回 (plan, available_desc)：
+      plan: [{"requested": 请求语言, "key": 实际语言键, "auto": 是否为自动字幕}, ...]
+      available_desc: 可用字幕的简要说明（用于提示信息）
+    """
+    manual = info.get("subtitles") or {}
+    auto = info.get("automatic_captions") or {}
+    original_lang = info.get("language") or ""
+
+    manual_keys = list(manual.keys())
+    auto_keys = list(auto.keys())
+
+    plan = []
+    used = set()
+    for lang in requested_langs:
+        key = pick_best_subtitle_key(lang, manual_keys, original_lang)
+        is_auto = False
+        if key is None:
+            key = pick_best_subtitle_key(lang, auto_keys, original_lang)
+            is_auto = True
+        if key is None or key in used:
+            continue
+        used.add(key)
+        plan.append({"requested": lang, "key": key, "auto": is_auto})
+
+    parts = []
+    if manual_keys:
+        parts.append("手动: " + ", ".join(manual_keys[:8]))
+    if auto_keys:
+        parts.append(f"自动: {len(auto_keys)} 种（如 " + ", ".join(auto_keys[:6]) + "）")
+    return plan, "；".join(parts)
+
+
+def describe_unmatched_langs(plan, requested_langs):
+    matched = {entry["requested"] for entry in plan}
+    return [lang for lang in requested_langs if lang not in matched]
+
+
+TOOL_SPECS = {
+    "yt-dlp": {
+        "names": ("yt-dlp",),
+        "version_args": ("--version",),
+        "version_regex": r"(\d{4}\.\d{1,2}\.\d{1,2}(?:\.\d+)?)",
+    },
+    "ffmpeg": {
+        "names": ("ffmpeg",),
+        "version_args": ("-version",),
+        "version_regex": r"ffmpeg version (\S+)",
+    },
+    "deno": {
+        "names": ("deno",),
+        "version_args": ("--version",),
+        "version_regex": r"deno (\d+\.\d+\.\d+\S*)",
+    },
+}
+
+
 class EnvChecker:
-    """环境检测器"""
-    
+    """环境检测器（支持同一工具的多个已安装版本）"""
+
+    @staticmethod
+    def search_dirs():
+        """返回用于搜索可执行文件的候选目录"""
+        dirs = []
+        # AppImage 便携模式：优先使用 AppImage 同目录下的工具
+        appimage = os.environ.get("APPIMAGE", "")
+        if appimage:
+            dirs.append(Path(appimage).resolve().parent)
+        try:
+            dirs.append(Path(sys.executable).resolve().parent)
+            dirs.append(Path(sys.prefix) / "bin")
+        except Exception:
+            pass
+        dirs.extend([
+            Path.home() / ".local" / "bin",
+            Path.home() / ".deno" / "bin",
+            Path.home() / ".cargo" / "bin",
+            Path.home() / "bin",
+            Path("/usr/local/bin"),
+            Path("/usr/bin"),
+            Path("/bin"),
+            Path("/opt/homebrew/bin"),
+            Path("/snap/bin"),
+        ])
+        unique = []
+        seen = set()
+        for d in dirs:
+            try:
+                key = str(d)
+            except Exception:
+                continue
+            if key not in seen:
+                seen.add(key)
+                unique.append(d)
+        return unique
+
+    @staticmethod
+    def get_version(tool, path):
+        """获取指定可执行文件的版本号，失败返回 None"""
+        spec = TOOL_SPECS.get(tool)
+        if not spec:
+            return None
+        try:
+            result = subprocess.run(
+                [str(path), *spec["version_args"]],
+                capture_output=True, text=True, timeout=10
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        output = (result.stdout or "") + (result.stderr or "")
+        match = re.search(spec["version_regex"], output)
+        if match:
+            return match.group(1)
+        first_line = output.strip().splitlines()[0].strip() if output.strip() else ""
+        return first_line or None
+
+    @staticmethod
+    def parse_version(version):
+        """将版本字符串转换为可比较的元组"""
+        if not version:
+            return ()
+        return tuple(int(n) for n in re.findall(r"\d+", version)[:4])
+
+    @staticmethod
+    def find_all(tool):
+        """查找该工具所有可用版本，按版本号从新到旧排序
+
+        返回 [{"path": str, "version": str, "version_tuple": tuple}, ...]
+        """
+        spec = TOOL_SPECS.get(tool)
+        if not spec:
+            return []
+
+        candidates = []
+        for name in spec["names"]:
+            which = shutil.which(name)
+            if which:
+                candidates.append(Path(which))
+        for directory in EnvChecker.search_dirs():
+            for name in spec["names"]:
+                candidate = directory / name
+                try:
+                    if candidate.is_file():
+                        candidates.append(candidate)
+                except OSError:
+                    continue
+
+        results = []
+        seen = set()
+        for candidate in candidates:
+            try:
+                real = candidate.resolve()
+            except OSError:
+                real = candidate
+            key = str(real)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                if not real.is_file() or not os.access(real, os.X_OK):
+                    continue
+            except OSError:
+                continue
+            version = EnvChecker.get_version(tool, real)
+            if version is None:
+                continue
+            results.append({
+                "path": str(real),
+                "version": version,
+                "version_tuple": EnvChecker.parse_version(version),
+            })
+
+        results.sort(key=lambda item: item["version_tuple"], reverse=True)
+        return results
+
+    @staticmethod
+    def _first(tool):
+        found = EnvChecker.find_all(tool)
+        return found[0]["path"] if found else None
+
     @staticmethod
     def check_yt_dlp():
-        pip_path = Path.home() / ".local" / "bin" / "yt-dlp"
-        if pip_path.exists():
-            return str(pip_path)
-        try:
-            result = subprocess.run(["yt-dlp", "--version"], capture_output=True, text=True, timeout=5)
-            if result.returncode == 0:
-                return "yt-dlp"
-        except:
-            pass
-        return None
-    
+        return EnvChecker._first("yt-dlp")
+
     @staticmethod
     def check_ffmpeg():
-        try:
-            result = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, timeout=5)
-            if result.returncode == 0:
-                return "ffmpeg"
-        except:
-            pass
-        return None
-    
+        return EnvChecker._first("ffmpeg")
+
     @staticmethod
     def check_deno():
-        deno_path = Path.home() / ".deno" / "bin" / "deno"
-        if deno_path.exists():
-            return str(deno_path)
-        try:
-            result = subprocess.run(["deno", "--version"], capture_output=True, text=True, timeout=5)
-            if result.returncode == 0:
-                return "deno"
-        except:
-            pass
-        return None
-    
+        return EnvChecker._first("deno")
+
     @staticmethod
     def check_python():
         return sys.executable
+
+    @staticmethod
+    def python_version():
+        return "%d.%d.%d" % sys.version_info[:3]
+
+
+def resolve_executable(configured_path, tool, fallback_name=None):
+    """解析要使用的可执行文件，返回 (path, version)
+
+    优先使用用户配置的路径；若配置无效则自动探测已安装版本。
+    """
+    if configured_path:
+        configured_path = str(configured_path).strip()
+        if configured_path:
+            candidate = Path(configured_path).expanduser()
+            try:
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return str(candidate), EnvChecker.get_version(tool, candidate)
+            except OSError:
+                pass
+            which = shutil.which(configured_path)
+            if which:
+                return which, EnvChecker.get_version(tool, which)
+
+    found = EnvChecker.find_all(tool)
+    if found:
+        return found[0]["path"], found[0]["version"]
+    return fallback_name, None
+
+
+_YTDLP_OPTIONS_CACHE = {}
+_YTDLP_OPTIONS_LOCK = threading.Lock()
+
+
+def get_ytdlp_options(exe_path):
+    """获取 yt-dlp 支持的命令行选项集合（用于兼容不同版本）"""
+    if not exe_path:
+        return set()
+    with _YTDLP_OPTIONS_LOCK:
+        cached = _YTDLP_OPTIONS_CACHE.get(exe_path)
+    if cached is not None:
+        return cached
+
+    options = set()
+    try:
+        result = subprocess.run(
+            [exe_path, "--help"], capture_output=True, text=True, timeout=20
+        )
+        options = set(re.findall(r"--[a-z0-9][a-z0-9-]*", result.stdout or ""))
+    except (OSError, subprocess.SubprocessError):
+        options = set()
+
+    with _YTDLP_OPTIONS_LOCK:
+        _YTDLP_OPTIONS_CACHE[exe_path] = options
+    return options
 
 
 class InstallDialog(tk.Toplevel):
@@ -292,482 +548,6 @@ class InstallDialog(tk.Toplevel):
     def install(self, distro):
         self.result = (self.component_name, distro)
         self.destroy()
-
-
-class EnvCheckFrame(ttk.Frame):
-    """可复用的环境检测框架"""
-    
-    def __init__(self, parent, config_manager, show_buttons=True):
-        super().__init__(parent)
-        self.config_manager = config_manager
-        self.show_buttons = show_buttons
-        self.create_widgets()
-    
-    def create_widgets(self):
-        result_frame = ttk.Frame(self)
-        result_frame.pack(fill=tk.BOTH, expand=True, pady=10)
-        
-        self.env_results = {}
-        self.yt_path_var = tk.StringVar()
-        self.ff_path_var = tk.StringVar()
-        
-        self.refresh_env()
-    
-    def refresh_env(self):
-        for widget in self.winfo_children():
-            widget.destroy()
-        
-        result_frame = ttk.Frame(self)
-        result_frame.pack(fill=tk.BOTH, expand=True, pady=10)
-        
-        # 检测 yt-dlp
-        ttk.Label(result_frame, text="yt-dlp: ", font=("", 10)).grid(row=0, column=0, sticky=tk.W, pady=5)
-        yt_result = EnvChecker.check_yt_dlp()
-        if yt_result:
-            ttk.Label(result_frame, text=f"✓ 已找到 ({yt_result})", foreground="green").grid(row=0, column=1, sticky=tk.W)
-        else:
-            ttk.Label(result_frame, text="✗ 未找到", foreground="red").grid(row=0, column=1, sticky=tk.W)
-        self.yt_path_var.set(yt_result or "")
-        ttk.Button(result_frame, text="安装", command=lambda: self.show_install("yt-dlp")).grid(row=0, column=2, padx=5, pady=5)
-        
-        # 检测 ffmpeg
-        ttk.Label(result_frame, text="ffmpeg: ", font=("", 10)).grid(row=1, column=0, sticky=tk.W, pady=5)
-        ff_result = EnvChecker.check_ffmpeg()
-        if ff_result:
-            ttk.Label(result_frame, text="✓ 已找到", foreground="green").grid(row=1, column=1, sticky=tk.W)
-        else:
-            ttk.Label(result_frame, text="✗ 未找到", foreground="red").grid(row=1, column=1, sticky=tk.W)
-        self.ff_path_var.set(ff_result or "")
-        ttk.Button(result_frame, text="安装", command=lambda: self.show_install("ffmpeg")).grid(row=1, column=2, padx=5, pady=5)
-        
-        # 检测 deno
-        ttk.Label(result_frame, text="deno: ", font=("", 10)).grid(row=2, column=0, sticky=tk.W, pady=5)
-        deno_result = EnvChecker.check_deno()
-        if deno_result:
-            ttk.Label(result_frame, text=f"✓ 已找到 ({deno_result})", foreground="green").grid(row=2, column=1, sticky=tk.W)
-        else:
-            ttk.Label(result_frame, text="✗ 未找到 (可选，但建议安装)", foreground="orange").grid(row=2, column=1, sticky=tk.W)
-        ttk.Button(result_frame, text="安装", command=lambda: self.show_install("deno")).grid(row=2, column=2, padx=5, pady=5)
-        
-        # 检测 Python
-        ttk.Label(result_frame, text="Python: ", font=("", 10)).grid(row=3, column=0, sticky=tk.W, pady=5)
-        py_result = EnvChecker.check_python()
-        ttk.Label(result_frame, text=f"✓ {py_result}", foreground="green").grid(row=3, column=1, sticky=tk.W)
-        ttk.Button(result_frame, text="安装", command=lambda: self.show_install("python3")).grid(row=3, column=2, padx=5, pady=5)
-        
-        # 手动选择路径
-        path_frame = ttk.LabelFrame(self, text="手动指定路径 (可选)")
-        path_frame.pack(fill=tk.X, pady=10)
-        
-        ttk.Label(path_frame, text="yt-dlp:").grid(row=0, column=0, padx=5, pady=5)
-        ttk.Entry(path_frame, textvariable=self.yt_path_var, width=50).grid(row=0, column=1, padx=5, pady=5)
-        ttk.Button(path_frame, text="浏览", command=lambda: self.browse_path("yt")).grid(row=0, column=2, padx=5, pady=5)
-        
-        ttk.Label(path_frame, text="ffmpeg:").grid(row=1, column=0, padx=5, pady=5)
-        ttk.Entry(path_frame, textvariable=self.ff_path_var, width=50).grid(row=1, column=1, padx=5, pady=5)
-        ttk.Button(path_frame, text="浏览", command=lambda: self.browse_path("ff")).grid(row=1, column=2, padx=5, pady=5)
-        
-        if self.show_buttons:
-            btn_frame = ttk.Frame(self)
-            btn_frame.pack(fill=tk.X, pady=10)
-            ttk.Button(btn_frame, text="重新检测", command=self.refresh_env).pack(side=tk.LEFT, padx=5)
-    
-    def show_install(self, component):
-        dialog = InstallDialog(self, component)
-        self.wait_window(dialog)
-        if dialog.result:
-            comp, distro = dialog.result
-            self.run_install(comp, distro)
-    
-    def run_install(self, component, distro):
-        """执行安装命令"""
-        install_cmds = {
-            "yt-dlp": {
-                "arch": "sudo pacman -S yt-dlp",
-                "debian": "pip install -U yt-dlp --break-system-packages",
-                "fedora": "sudo dnf install yt-dlp"
-            },
-            "ffmpeg": {
-                "arch": "sudo pacman -S ffmpeg",
-                "debian": "sudo apt install ffmpeg",
-                "fedora": "sudo dnf install ffmpeg"
-            },
-            "deno": {
-                "arch": "sudo pacman -S deno",
-                "debian": "curl -fsSL https://deno.land/install.sh | sh",
-                "fedora": "sudo dnf install deno"
-            },
-            "python3": {
-                "arch": "sudo pacman -S python python-pip",
-                "debian": "sudo apt install python3 python3-pip",
-                "fedora": "sudo dnf install python3 python3-pip"
-            }
-        }
-        
-        cmd = install_cmds.get(component, {}).get(distro, "")
-        if not cmd:
-            messagebox.showerror("错误", f"未找到 {component} 在 {distro} 上的安装命令", parent=self)
-            return
-        
-        # 在新终端中执行
-        try:
-            if distro == "debian" and component == "yt-dlp":
-                # pip 安装不需要终端
-                result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-                if result.returncode == 0:
-                    messagebox.showinfo("成功", f"{component} 安装成功", parent=self)
-                else:
-                    messagebox.showerror("失败", f"安装失败: {result.stderr}", parent=self)
-            else:
-                # 需要终端的命令
-                messagebox.showinfo("安装", f"请在终端中执行以下命令:\n\n{cmd}", parent=self)
-        except Exception as e:
-            messagebox.showerror("错误", str(e), parent=self)
-        
-        self.refresh_env()
-    
-    def browse_path(self, tool):
-        path = filedialog.askopenfilename(title="选择可执行文件", parent=self)
-        if path:
-            if tool == "yt":
-                self.yt_path_var.set(path)
-            elif tool == "ff":
-                self.ff_path_var.set(path)
-    
-    def save_paths(self):
-        yt_path = self.yt_path_var.get()
-        ff_path = self.ff_path_var.get()
-        if yt_path:
-            self.config_manager.set("yt_dlp_path", yt_path)
-        if ff_path:
-            self.config_manager.set("ffmpeg_path", ff_path)
-
-
-class FirstRunWizard(tk.Toplevel):
-    """首次运行向导"""
-    
-    def __init__(self, parent, config_manager):
-        super().__init__(parent)
-        self.title("首次配置向导")
-        self.geometry("600x550")
-        self.resizable(False, False)
-        self.config_manager = config_manager
-        self.result = None
-        
-        self.transient(parent)
-        self.grab_set()
-        
-        self.current_step = 0
-        self.steps = [
-            self.step_welcome,
-            self.step_config_dir,
-            self.step_yt_dlp,
-            self.step_ffmpeg,
-            self.step_deno,
-            self.step_python,
-            self.step_cookie,
-            self.step_finish
-        ]
-        
-        self.yt_path_var = tk.StringVar()
-        self.ff_path_var = tk.StringVar()
-        self.config_dir_var = tk.StringVar(value=str(CONFIG_DIR))
-        
-        self.show_step()
-        bring_to_front(self)
-        
-        self.protocol("WM_DELETE_WINDOW", self.on_close)
-    
-    def show_step(self):
-        for widget in self.winfo_children():
-            widget.destroy()
-        self.steps[self.current_step]()
-    
-    def step_welcome(self):
-        frame = ttk.Frame(self, padding=20)
-        frame.pack(fill=tk.BOTH, expand=True)
-        
-        ttk.Label(frame, text="欢迎使用 YouTube 万能下载器", font=("", 16, "bold")).pack(pady=20)
-        ttk.Label(frame, text="本向导将帮助您完成初始配置", font=("", 10)).pack(pady=10)
-        ttk.Label(frame, text="• 检测运行环境\n• 配置认证方式\n• 设置默认选项", font=("", 10)).pack(pady=10)
-        
-        btn_frame = ttk.Frame(frame)
-        btn_frame.pack(fill=tk.X, pady=20)
-        ttk.Button(btn_frame, text="开始配置", command=self.next_step).pack(side=tk.RIGHT)
-    
-    def step_config_dir(self):
-        frame = ttk.Frame(self, padding=20)
-        frame.pack(fill=tk.BOTH, expand=True)
-        
-        ttk.Label(frame, text="配置文件目录", font=("", 14, "bold")).pack(pady=10)
-        ttk.Label(frame, text="选择配置文件的存放位置", font=("", 10)).pack(pady=5)
-        ttk.Label(frame, text=f"当前目录: {CONFIG_DIR}", font=("", 9)).pack(pady=5)
-        
-        dir_frame = ttk.Frame(frame)
-        dir_frame.pack(fill=tk.X, pady=20)
-        
-        ttk.Label(dir_frame, text="目录:").pack(side=tk.LEFT, padx=5)
-        ttk.Entry(dir_frame, textvariable=self.config_dir_var, width=50).pack(side=tk.LEFT, padx=5)
-        ttk.Button(dir_frame, text="浏览", command=self.browse_config_dir).pack(side=tk.LEFT, padx=5)
-        
-        btn_frame = ttk.Frame(frame)
-        btn_frame.pack(fill=tk.X, pady=20)
-        ttk.Button(btn_frame, text="上一步", command=self.prev_step).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="下一步", command=self.next_step).pack(side=tk.RIGHT, padx=5)
-    
-    def browse_config_dir(self):
-        path = filedialog.askdirectory(title="选择配置文件目录", parent=self)
-        if path:
-            self.config_dir_var.set(path)
-    
-    def step_yt_dlp(self):
-        frame = ttk.Frame(self, padding=20)
-        frame.pack(fill=tk.BOTH, expand=True)
-        
-        ttk.Label(frame, text="环境检测 - yt-dlp", font=("", 14, "bold")).pack(pady=10)
-        ttk.Label(frame, text="yt-dlp 是 YouTube 视频下载的核心组件", font=("", 10)).pack(pady=5)
-        
-        result_frame = ttk.Frame(frame)
-        result_frame.pack(fill=tk.BOTH, expand=True, pady=10)
-        
-        ttk.Label(result_frame, text="yt-dlp: ", font=("", 10)).grid(row=0, column=0, sticky=tk.W, pady=5)
-        yt_result = EnvChecker.check_yt_dlp()
-        if yt_result:
-            ttk.Label(result_frame, text=f"✓ 已找到 ({yt_result})", foreground="green").grid(row=0, column=1, sticky=tk.W)
-        else:
-            ttk.Label(result_frame, text="✗ 未找到", foreground="red").grid(row=0, column=1, sticky=tk.W)
-        self.yt_path_var.set(yt_result or "")
-        ttk.Button(result_frame, text="安装", command=lambda: self.show_install("yt-dlp")).grid(row=0, column=2, padx=5, pady=5)
-        
-        path_frame = ttk.LabelFrame(frame, text="手动指定路径 (可选)")
-        path_frame.pack(fill=tk.X, pady=10)
-        ttk.Label(path_frame, text="yt-dlp:").grid(row=0, column=0, padx=5, pady=5)
-        ttk.Entry(path_frame, textvariable=self.yt_path_var, width=50).grid(row=0, column=1, padx=5, pady=5)
-        ttk.Button(path_frame, text="浏览", command=lambda: self.browse_path("yt")).grid(row=0, column=2, padx=5, pady=5)
-        
-        btn_frame = ttk.Frame(frame)
-        btn_frame.pack(fill=tk.X, pady=10)
-        ttk.Button(btn_frame, text="上一步", command=self.prev_step).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="下一步", command=self.next_step).pack(side=tk.RIGHT, padx=5)
-    
-    def step_ffmpeg(self):
-        frame = ttk.Frame(self, padding=20)
-        frame.pack(fill=tk.BOTH, expand=True)
-        
-        ttk.Label(frame, text="环境检测 - ffmpeg", font=("", 14, "bold")).pack(pady=10)
-        ttk.Label(frame, text="ffmpeg 用于视频和音频处理", font=("", 10)).pack(pady=5)
-        
-        result_frame = ttk.Frame(frame)
-        result_frame.pack(fill=tk.BOTH, expand=True, pady=10)
-        
-        ttk.Label(result_frame, text="ffmpeg: ", font=("", 10)).grid(row=0, column=0, sticky=tk.W, pady=5)
-        ff_result = EnvChecker.check_ffmpeg()
-        if ff_result:
-            ttk.Label(result_frame, text=f"✓ 已找到 ({ff_result})", foreground="green").grid(row=0, column=1, sticky=tk.W)
-        else:
-            ttk.Label(result_frame, text="✗ 未找到", foreground="red").grid(row=0, column=1, sticky=tk.W)
-        self.ff_path_var.set(ff_result or "")
-        ttk.Button(result_frame, text="安装", command=lambda: self.show_install("ffmpeg")).grid(row=0, column=2, padx=5, pady=5)
-        
-        path_frame = ttk.LabelFrame(frame, text="手动指定路径 (可选)")
-        path_frame.pack(fill=tk.X, pady=10)
-        ttk.Label(path_frame, text="ffmpeg:").grid(row=0, column=0, padx=5, pady=5)
-        ttk.Entry(path_frame, textvariable=self.ff_path_var, width=50).grid(row=0, column=1, padx=5, pady=5)
-        ttk.Button(path_frame, text="浏览", command=lambda: self.browse_path("ff")).grid(row=0, column=2, padx=5, pady=5)
-        
-        btn_frame = ttk.Frame(frame)
-        btn_frame.pack(fill=tk.X, pady=10)
-        ttk.Button(btn_frame, text="上一步", command=self.prev_step).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="下一步", command=self.next_step).pack(side=tk.RIGHT, padx=5)
-    
-    def step_deno(self):
-        frame = ttk.Frame(self, padding=20)
-        frame.pack(fill=tk.BOTH, expand=True)
-        
-        ttk.Label(frame, text="环境检测 - deno", font=("", 14, "bold")).pack(pady=10)
-        ttk.Label(frame, text="deno 用于执行 JavaScript 代码 (可选，但建议安装)", font=("", 10)).pack(pady=5)
-        
-        result_frame = ttk.Frame(frame)
-        result_frame.pack(fill=tk.BOTH, expand=True, pady=10)
-        
-        ttk.Label(result_frame, text="deno: ", font=("", 10)).grid(row=0, column=0, sticky=tk.W, pady=5)
-        deno_result = EnvChecker.check_deno()
-        if deno_result:
-            ttk.Label(result_frame, text=f"✓ 已找到 ({deno_result})", foreground="green").grid(row=0, column=1, sticky=tk.W)
-        else:
-            ttk.Label(result_frame, text="✗ 未找到 (可选，但建议安装)", foreground="orange").grid(row=0, column=1, sticky=tk.W)
-        ttk.Button(result_frame, text="安装", command=lambda: self.show_install("deno")).grid(row=0, column=2, padx=5, pady=5)
-        
-        btn_frame = ttk.Frame(frame)
-        btn_frame.pack(fill=tk.X, pady=10)
-        ttk.Button(btn_frame, text="上一步", command=self.prev_step).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="下一步", command=self.next_step).pack(side=tk.RIGHT, padx=5)
-    
-    def step_python(self):
-        frame = ttk.Frame(self, padding=20)
-        frame.pack(fill=tk.BOTH, expand=True)
-        
-        ttk.Label(frame, text="环境检测 - Python", font=("", 14, "bold")).pack(pady=10)
-        ttk.Label(frame, text="Python 是运行本程序的必要环境", font=("", 10)).pack(pady=5)
-        
-        result_frame = ttk.Frame(frame)
-        result_frame.pack(fill=tk.BOTH, expand=True, pady=10)
-        
-        ttk.Label(result_frame, text="Python: ", font=("", 10)).grid(row=0, column=0, sticky=tk.W, pady=5)
-        py_result = EnvChecker.check_python()
-        ttk.Label(result_frame, text=f"✓ {py_result}", foreground="green").grid(row=0, column=1, sticky=tk.W)
-        ttk.Button(result_frame, text="安装", command=lambda: self.show_install("python3")).grid(row=0, column=2, padx=5, pady=5)
-        
-        btn_frame = ttk.Frame(frame)
-        btn_frame.pack(fill=tk.X, pady=10)
-        ttk.Button(btn_frame, text="上一步", command=self.prev_step).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="下一步", command=self.next_step).pack(side=tk.RIGHT, padx=5)
-    
-    def step_cookie(self):
-        frame = ttk.Frame(self, padding=20)
-        frame.pack(fill=tk.BOTH, expand=True)
-        
-        ttk.Label(frame, text="Cookie 认证方式", font=("", 14, "bold")).pack(pady=10)
-        ttk.Label(frame, text="选择如何获取 YouTube 认证信息", font=("", 10)).pack(pady=5)
-        
-        cookie_frame = ttk.Frame(frame)
-        cookie_frame.pack(fill=tk.BOTH, expand=True, pady=10)
-        
-        self.cookie_type_var = tk.StringVar(value="none")
-        
-        ttk.Radiobutton(cookie_frame, text="跳过认证 (不推荐，可能无法下载)", variable=self.cookie_type_var, value="none").pack(anchor=tk.W, pady=5)
-        ttk.Radiobutton(cookie_frame, text="使用 cookies.txt 文件", variable=self.cookie_type_var, value="file").pack(anchor=tk.W, pady=5)
-        ttk.Radiobutton(cookie_frame, text="从 Firefox 浏览器导入", variable=self.cookie_type_var, value="firefox").pack(anchor=tk.W, pady=5)
-        ttk.Radiobutton(cookie_frame, text="从 Chrome 浏览器导入", variable=self.cookie_type_var, value="chrome").pack(anchor=tk.W, pady=5)
-        
-        file_frame = ttk.Frame(cookie_frame)
-        file_frame.pack(fill=tk.X, pady=5, padx=20)
-        ttk.Label(file_frame, text="cookies.txt 路径:").pack(side=tk.LEFT)
-        self.cookie_file_var = tk.StringVar()
-        ttk.Entry(file_frame, textvariable=self.cookie_file_var, width=40).pack(side=tk.LEFT, padx=5)
-        ttk.Button(file_frame, text="浏览", command=self.browse_cookie).pack(side=tk.LEFT)
-        
-        btn_frame = ttk.Frame(frame)
-        btn_frame.pack(fill=tk.X, pady=10)
-        ttk.Button(btn_frame, text="上一步", command=self.prev_step).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="下一步", command=self.next_step).pack(side=tk.RIGHT, padx=5)
-    
-    def step_finish(self):
-        frame = ttk.Frame(self, padding=20)
-        frame.pack(fill=tk.BOTH, expand=True)
-        
-        ttk.Label(frame, text="配置完成", font=("", 14, "bold")).pack(pady=20)
-        ttk.Label(frame, text="您可以随时在设置中修改这些选项", font=("", 10)).pack(pady=10)
-        
-        btn_frame = ttk.Frame(frame)
-        btn_frame.pack(fill=tk.X, pady=20)
-        ttk.Button(btn_frame, text="上一步", command=self.prev_step).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="完成", command=self.finish).pack(side=tk.RIGHT, padx=5)
-    
-    def browse_cookie(self):
-        path = filedialog.askopenfilename(title="选择 cookies.txt", filetypes=[("Text files", "*.txt"), ("All files", "*.*")], parent=self)
-        if path:
-            self.cookie_file_var.set(path)
-    
-    def browse_path(self, tool):
-        path = filedialog.askopenfilename(title="选择可执行文件", parent=self)
-        if path:
-            if tool == "yt":
-                self.yt_path_var.set(path)
-            elif tool == "ff":
-                self.ff_path_var.set(path)
-    
-    def show_install(self, component):
-        dialog = InstallDialog(self, component)
-        self.wait_window(dialog)
-        if dialog.result:
-            comp, distro = dialog.result
-            self.run_install(comp, distro)
-    
-    def run_install(self, component, distro):
-        """执行安装命令"""
-        install_cmds = {
-            "yt-dlp": {
-                "arch": "sudo pacman -S yt-dlp",
-                "debian": "pip install -U yt-dlp --break-system-packages",
-                "fedora": "sudo dnf install yt-dlp"
-            },
-            "ffmpeg": {
-                "arch": "sudo pacman -S ffmpeg",
-                "debian": "sudo apt install ffmpeg",
-                "fedora": "sudo dnf install ffmpeg"
-            },
-            "deno": {
-                "arch": "sudo pacman -S deno",
-                "debian": "curl -fsSL https://deno.land/install.sh | sh",
-                "fedora": "sudo dnf install deno"
-            },
-            "python3": {
-                "arch": "sudo pacman -S python python-pip",
-                "debian": "sudo apt install python3 python3-pip",
-                "fedora": "sudo dnf install python3 python3-pip"
-            }
-        }
-        
-        cmd = install_cmds.get(component, {}).get(distro, "")
-        if not cmd:
-            messagebox.showerror("错误", f"未找到 {component} 在 {distro} 上的安装命令", parent=self)
-            return
-        
-        # 在新终端中执行
-        try:
-            if distro == "debian" and component == "yt-dlp":
-                # pip 安装不需要终端
-                result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-                if result.returncode == 0:
-                    messagebox.showinfo("成功", f"{component} 安装成功", parent=self)
-                else:
-                    messagebox.showerror("失败", f"安装失败: {result.stderr}", parent=self)
-            else:
-                # 需要终端的命令
-                messagebox.showinfo("安装", f"请在终端中执行以下命令:\n\n{cmd}", parent=self)
-        except Exception as e:
-            messagebox.showerror("错误", str(e), parent=self)
-        
-        self.show_step()
-    
-    def next_step(self):
-        if self.current_step == 1:  # config_dir 步骤
-            new_dir = self.config_dir_var.get()
-            if new_dir and new_dir != str(CONFIG_DIR):
-                set_config_dir(new_dir)
-                # 重新加载配置管理器
-                self.config_manager = ConfigManager()
-                # 同步更新历史目录到新配置目录下
-                self.config_manager.set("history_dir", str(HISTORY_DIR))
-        elif self.current_step == 2:  # yt-dlp 步骤
-            self.config_manager.set("yt_dlp_path", self.yt_path_var.get())
-        elif self.current_step == 3:  # ffmpeg 步骤
-            self.config_manager.set("ffmpeg_path", self.ff_path_var.get())
-        elif self.current_step == 6:  # cookie 步骤
-            self.config_manager.set("cookie_type", self.cookie_type_var.get())
-            if self.cookie_type_var.get() == "file":
-                self.config_manager.set("cookie_file", self.cookie_file_var.get())
-        
-        self.current_step += 1
-        if self.current_step >= len(self.steps):
-            self.finish()
-        else:
-            self.show_step()
-    
-    def prev_step(self):
-        if self.current_step > 0:
-            self.current_step -= 1
-            self.show_step()
-    
-    def finish(self):
-        self.config_manager.save()
-        self.result = True
-        self.destroy()
-    
-    def on_close(self):
-        if messagebox.askyesno("确认", "确定要退出配置向导吗？", parent=self):
-            self.destroy()
 
 
 class SettingsWindow(tk.Toplevel):
@@ -1109,14 +889,26 @@ class SettingsWindow(tk.Toplevel):
             self.download_log_dir_var.set(path)
     
     def _create_env_page(self, parent, component, description, path_key, optional=False):
-        """创建环境检测页面（不再自动把检测到的路径填入输入框）"""
-        frame_info = {"result_label": None, "path_var": None}
+        """创建环境检测页面（支持同一工具的多个已安装版本）"""
+        frame_info = {
+            "result_label": None,
+            "path_var": None,
+            "version_label": None,
+            "combo": None,
+            "component": component,
+            "optional": optional,
+        }
 
         # 配置项映射
         config_key_map = {
             "yt": "yt_dlp_path",
             "ff": "ffmpeg_path",
             "deno": "deno_path"
+        }
+        tool_key_map = {
+            "yt": "yt-dlp",
+            "ff": "ffmpeg",
+            "deno": "deno"
         }
 
         ttk.Label(parent, text=description, font=("", 10)).pack(pady=5)
@@ -1127,55 +919,134 @@ class SettingsWindow(tk.Toplevel):
 
         ttk.Label(result_frame, text=f"{component}: ", font=("", 10)).pack(side=tk.LEFT)
 
-        # 检测组件
-        check_func = {
-            "yt-dlp": EnvChecker.check_yt_dlp,
-            "ffmpeg": EnvChecker.check_ffmpeg,
-            "deno": EnvChecker.check_deno,
-            "python3": EnvChecker.check_python
-        }.get(component, lambda: None)
-
-        result = check_func()
-        if result:
-            result_text = f"✓ 已找到 ({result})" if component != "python3" else f"✓ {result}"
-            result_color = "green"
-        else:
-            result_text = "✗ 未找到" + (" (可选，但建议安装)" if optional else "")
-            result_color = "red" if not optional else "orange"
-
-        frame_info["result_label"] = ttk.Label(result_frame, text=result_text, foreground=result_color)
+        frame_info["result_label"] = ttk.Label(result_frame, text="检测中...", foreground="gray")
         frame_info["result_label"].pack(side=tk.LEFT, padx=5)
 
         # 安装按钮
         ttk.Button(result_frame, text="安装",
-                  command=lambda: self._install_component(component, frame_info["result_label"], optional)).pack(side=tk.LEFT, padx=5)
+                   command=lambda: self._install_component(frame_info, optional)).pack(side=tk.LEFT, padx=5)
 
-        # 手动指定路径（从配置读取，不再自动填充检测结果）
         if path_key:
-            path_frame = ttk.LabelFrame(parent, text="手动指定路径 (可选)")
-            path_frame.pack(fill=tk.X, pady=10)
-
+            tool = tool_key_map.get(path_key, component)
             config_key = config_key_map.get(path_key, "")
             saved_path = self.config_manager.get(config_key, "") if config_key else ""
-            frame_info["path_var"] = tk.StringVar(value=saved_path)
+            frame_info["tool"] = tool
             frame_info["config_key"] = config_key
-            path_entry = ttk.Entry(path_frame, textvariable=frame_info["path_var"], width=50)
-            path_entry.pack(side=tk.LEFT, padx=5, pady=5)
-            ttk.Button(path_frame, text="浏览",
-                      command=lambda: self._browse_env_path(frame_info["path_var"])).pack(side=tk.LEFT, padx=5, pady=5)
+            frame_info["path_var"] = tk.StringVar(value=saved_path)
 
-        frame_info["component"] = component
+            path_frame = ttk.LabelFrame(parent, text="使用的可执行文件（留空则自动检测，可指定不同版本）")
+            path_frame.pack(fill=tk.X, pady=10)
+
+            combo = ttk.Combobox(path_frame, textvariable=frame_info["path_var"], width=58)
+            combo.pack(side=tk.LEFT, padx=5, pady=5)
+            combo.bind("<<ComboboxSelected>>", lambda e, fi=frame_info: self._update_env_version(fi))
+            frame_info["combo"] = combo
+
+            ttk.Button(path_frame, text="浏览",
+                       command=lambda fi=frame_info: self._browse_env_path(fi)).pack(side=tk.LEFT, padx=5, pady=5)
+            ttk.Button(path_frame, text="扫描已安装版本",
+                       command=lambda fi=frame_info: self._scan_env_versions(fi)).pack(side=tk.LEFT, padx=5, pady=5)
+
+            version_label = ttk.Label(parent, text="", foreground="gray")
+            version_label.pack(anchor=tk.W, padx=5)
+            frame_info["version_label"] = version_label
+
+        self.refresh_env_page(frame_info)
         return frame_info
+
+    def refresh_env_page(self, frame_info):
+        """刷新单个环境页面的检测结果（不覆盖用户填写的路径）"""
+        label = frame_info.get("result_label")
+        if label is None:
+            return
+        component = frame_info.get("component", "")
+        optional = frame_info.get("optional", False)
+
+        if component == "python3":
+            label.config(text=f"✓ {EnvChecker.check_python()} (Python {EnvChecker.python_version()})",
+                         foreground="green")
+            return
+
+        tool = frame_info.get("tool", component)
+        found = EnvChecker.find_all(tool)
+        requested = ""
+        if frame_info.get("path_var") is not None:
+            requested = frame_info["path_var"].get().strip()
+        effective_path, effective_version = resolve_executable(requested, tool)
+
+        if frame_info.get("combo") is not None:
+            frame_info["combo"]["values"] = [item["path"] for item in found]
+
+        if found or effective_path:
+            text = f"✓ 已找到 · 版本 {effective_version or '未知'}"
+            if effective_path:
+                text += f" · {effective_path}"
+            if len(found) > 1:
+                versions = "、".join(item["version"] for item in found[:6])
+                text += f"（共 {len(found)} 个版本: {versions}）"
+            label.config(text=text, foreground="green")
+            if frame_info.get("version_label") is not None:
+                requested_ok = True
+                if requested and effective_path:
+                    if os.path.isabs(requested):
+                        try:
+                            requested_ok = os.path.exists(requested) and \
+                                Path(requested).resolve() == Path(effective_path).resolve()
+                        except OSError:
+                            requested_ok = False
+                    else:
+                        requested_ok = shutil.which(requested) == effective_path
+                if requested and not requested_ok:
+                    frame_info["version_label"].config(text="配置的路径不可用，已自动改用检测到的版本")
+                else:
+                    frame_info["version_label"].config(
+                        text=f"当前使用版本: {effective_version or '未知'}" + (f"（{effective_path}）" if effective_path else ""))
+        else:
+            text = "✗ 未找到" + (" (可选，但建议安装)" if optional else "")
+            label.config(text=text, foreground="orange" if optional else "red")
+            if frame_info.get("version_label") is not None:
+                frame_info["version_label"].config(text="未检测到可用版本，请手动指定路径或使用“安装”")
+
+    def _update_env_version(self, frame_info):
+        """用户从下拉列表选择路径后，立即显示该路径的版本"""
+        tool = frame_info.get("tool")
+        path = frame_info["path_var"].get().strip() if frame_info.get("path_var") is not None else ""
+        if not tool or not path:
+            self.refresh_env_page(frame_info)
+            return
+        version = EnvChecker.get_version(tool, path)
+        if version and frame_info.get("version_label") is not None:
+            frame_info["version_label"].config(text=f"当前使用版本: {version}（{path}）")
+            frame_info["result_label"].config(text=f"✓ 已找到 · 版本 {version}", foreground="green")
+        else:
+            self.refresh_env_page(frame_info)
+
+    def _scan_env_versions(self, frame_info):
+        """扫描并列出该工具所有已安装版本"""
+        tool = frame_info.get("tool")
+        if not tool:
+            return
+        found = EnvChecker.find_all(tool)
+        if frame_info.get("combo") is not None:
+            frame_info["combo"]["values"] = [item["path"] for item in found]
+        if not frame_info.get("version_label"):
+            return
+        if found:
+            summary = "；".join(f"{item['version']} → {item['path']}" for item in found[:8])
+            frame_info["version_label"].config(text=f"检测到 {len(found)} 个版本: {summary}")
+        else:
+            frame_info["version_label"].config(text="未检测到任何已安装版本")
     
-    def _install_component(self, component, result_label, optional):
+    def _install_component(self, frame_info, optional):
         """安装组件"""
+        component = frame_info.get("component", "")
         dialog = InstallDialog(self, component)
         self.wait_window(dialog)
         if dialog.result:
             comp, distro = dialog.result
-            self._run_install(comp, distro, result_label, optional)
+            self._run_install(comp, distro, frame_info, optional)
     
-    def _run_install(self, component, distro, result_label, optional):
+    def _run_install(self, component, distro, frame_info, optional):
         """执行安装命令"""
         install_cmds = {
             "yt-dlp": {
@@ -1210,17 +1081,7 @@ class SettingsWindow(tk.Toplevel):
                 result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
                 if result.returncode == 0:
                     messagebox.showinfo("成功", f"{component} 安装成功", parent=self)
-                    # 更新检测结果
-                    check_func = {
-                        "yt-dlp": EnvChecker.check_yt_dlp,
-                        "ffmpeg": EnvChecker.check_ffmpeg,
-                        "deno": EnvChecker.check_deno,
-                        "python3": EnvChecker.check_python
-                    }.get(component, lambda: None)
-                    new_result = check_func()
-                    if new_result:
-                        result_text = f"✓ 已找到 ({new_result})" if component != "python3" else f"✓ {new_result}"
-                        result_label.config(text=result_text, foreground="green")
+                    self.refresh_env_page(frame_info)
                 else:
                     messagebox.showerror("失败", f"安装失败: {result.stderr}", parent=self)
             else:
@@ -1228,41 +1089,20 @@ class SettingsWindow(tk.Toplevel):
         except Exception as e:
             messagebox.showerror("错误", str(e), parent=self)
     
-    def _browse_env_path(self, path_var):
+    def _browse_env_path(self, frame_info):
         """浏览环境路径"""
+        path_var = frame_info.get("path_var")
+        if path_var is None:
+            return
         path = filedialog.askopenfilename(title="选择可执行文件", parent=self)
         if path:
             path_var.set(path)
+            self._update_env_version(frame_info)
     
     def refresh_all_env(self):
         """重新检测所有环境（只更新检测结果，不覆盖手动输入的路径）"""
-        # 刷新 yt-dlp
-        yt_result = EnvChecker.check_yt_dlp()
-        if yt_result:
-            self.yt_env_frame["result_label"].config(text=f"✓ 已找到 ({yt_result})", foreground="green")
-        else:
-            self.yt_env_frame["result_label"].config(text="✗ 未找到", foreground="red")
-
-        # 刷新 ffmpeg
-        ff_result = EnvChecker.check_ffmpeg()
-        if ff_result:
-            self.ff_env_frame["result_label"].config(text=f"✓ 已找到 ({ff_result})", foreground="green")
-        else:
-            self.ff_env_frame["result_label"].config(text="✗ 未找到", foreground="red")
-
-        # 刷新 deno
-        deno_result = EnvChecker.check_deno()
-        if deno_result:
-            self.deno_env_frame["result_label"].config(text=f"✓ 已找到 ({deno_result})", foreground="green")
-        else:
-            self.deno_env_frame["result_label"].config(text="✗ 未找到 (可选，但建议安装)", foreground="orange")
-
-        # 刷新 Python
-        py_result = EnvChecker.check_python()
-        if py_result:
-            self.py_env_frame["result_label"].config(text=f"✓ {py_result}", foreground="green")
-        else:
-            self.py_env_frame["result_label"].config(text="✗ 未找到", foreground="red")
+        for frame in (self.yt_env_frame, self.ff_env_frame, self.deno_env_frame, self.py_env_frame):
+            self.refresh_env_page(frame)
     
     def save_settings(self):
         new_config_dir = self.config_dir_var.get()
@@ -1329,6 +1169,18 @@ class ProgressWindow(tk.Toplevel):
         self.skip_current = False
         self.download_log_file = get_download_log_path(config_manager)
         self.download_log_lock = threading.Lock()
+
+        # 解析实际使用的工具及版本（兼容不同版本）
+        self.yt_dlp_exe, self.yt_dlp_version = resolve_executable(
+            config_manager.get("yt_dlp_path", ""), "yt-dlp", fallback_name="yt-dlp"
+        )
+        self.ffmpeg_exe, self.ffmpeg_version = resolve_executable(
+            config_manager.get("ffmpeg_path", ""), "ffmpeg"
+        )
+        self.deno_exe, self.deno_version = resolve_executable(
+            config_manager.get("deno_path", ""), "deno"
+        )
+        self.ytdlp_options = get_ytdlp_options(self.yt_dlp_exe)
 
         self.transient(parent)
         self.create_widgets()
@@ -1482,6 +1334,13 @@ class ProgressWindow(tk.Toplevel):
             success = 0
             failed = 0
 
+            env_msg = (
+                f"运行环境: yt-dlp {self.yt_dlp_version or '未知版本'} ({self.yt_dlp_exe})"
+                f" | ffmpeg {self.ffmpeg_version or '未找到'}"
+                f" | deno {self.deno_version or '未找到'}"
+            )
+            self.after(0, lambda msg=env_msg: self.log(msg))
+
             for i, item in enumerate(self.download_items, 1):
                 if not self.running:
                     break
@@ -1577,158 +1436,155 @@ class ProgressWindow(tk.Toplevel):
         except tk.TclError:
             pass
     
-    def check_url_type(self, url):
-        """检测 URL 类型，返回 'video'、'live'、'list' 或 'unknown'"""
-        yt_dlp = self.config_manager.get("yt_dlp_path", "yt-dlp") or "yt-dlp"
+    SUBTITLE_EXTS = (".srt", ".vtt", ".ass", ".lrc", ".ttml", ".json3")
+
+    def is_youtube_url(self, url):
         lowered = url.lower()
-        
-        # 明确的播放列表/频道页面直接判定为列表
-        if any(k in lowered for k in ["playlist?", "/channel/", "/c/", "/user/", "/@"]):
-            return "list", ""
-        
-        # watch 页面但包含播放列表参数（YouTube Mix / 播放列表）也判定为列表
-        if "list=" in lowered or "start_radio" in lowered:
-            return "list", ""
-        
+        return "youtube.com" in lowered or "youtu.be" in lowered
+
+    @staticmethod
+    def looks_like_single_video(url):
+        lowered = url.lower()
+        return any(key in lowered for key in ["watch?", "youtu.be/", "/shorts/", "/live/"])
+
+    def fetch_video_info(self, url, no_playlist=False):
+        """单独获取单个视频的元数据（用于解析可用字幕语言）"""
+        cmd = [self.yt_dlp_exe, "--dump-json", "--no-warnings"]
+        if no_playlist and "--no-playlist" in self.ytdlp_options:
+            cmd.append("--no-playlist")
+        cmd.extend(self._base_args(url))
+        cmd.append(url)
         try:
-            # 常规检测（单视频）
-            cmd = [yt_dlp, "--dump-json", "--no-warnings", url]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
             if result.returncode != 0:
-                return "unknown", ""
-            
-            lines = [l for l in result.stdout.strip().split('\n') if l.strip()]
-            if not lines:
-                return "unknown", ""
-            
-            data = json.loads(lines[0])
-            
-            # 检测直播
-            if data.get("is_live") or data.get("live_status") == "is_live":
-                return "live", data.get("title", "")
-            
-            # 检测播放列表/频道
-            if data.get("_type") == "playlist" or data.get("playlist_count", 0) > 1 or "entries" in data:
-                return "list", data.get("title", "")
-            
-            return "video", data.get("title", "")
+                return None
+            lines = [line for line in result.stdout.strip().split("\n") if line.strip()]
+            return json.loads(lines[0]) if lines else None
         except Exception:
-            return "unknown", ""
-    
-    def download_item(self, item, force=False):
-        url = item['url']
-        checks = item['checks']
-        sub_langs = item.get('sub_langs', ['en', 'zh-Hans'])
-        
-        # 检测 URL 类型
-        self.after(0, lambda msg=f"检测 URL 类型: {url}": self.log(msg))
-        url_type, title = self.check_url_type(url)
-        self.after(0, lambda msg=f"URL 类型检测结果: {url_type}": self.log(msg))
-        
-        # 检测到直播时跳过
-        if url_type == "live" and self.config_manager.get("skip_live", True):
-            return {"success": False, "url": url, "title": title or "未知标题", "error": "检测到直播，已跳过", "has_sub": False, "skipped": True, "live": True}
-        
-        # 如果是不下载视频列表模式且 URL 是列表，则只下载当前视频
-        no_playlist = (url_type == "list" and self.config_manager.get("skip_video_lists", True))
-        
-        yt_dlp = self.config_manager.get("yt_dlp_path", "yt-dlp")
-        if not yt_dlp:
-            yt_dlp = "yt-dlp"
-        
-        cmd = [yt_dlp]
-        
+            return None
+
+    def _base_args(self, url):
+        """构建 yt-dlp 公共参数，并根据能力检测兼容不同版本"""
+        args = []
+
         cookie_type = self.config_manager.get("cookie_type", "none")
         if cookie_type == "file":
             cookie_file = self.config_manager.get("cookie_file", "")
             if cookie_file and os.path.exists(cookie_file):
-                cmd.extend(["--cookies", cookie_file])
+                args.extend(["--cookies", cookie_file])
         elif cookie_type == "firefox":
-            cmd.extend(["--cookies-from-browser", "firefox"])
+            args.extend(["--cookies-from-browser", "firefox"])
         elif cookie_type == "chrome":
-            cmd.extend(["--cookies-from-browser", "chrome"])
-        
-        cmd.extend(["--retries", "infinite", "--fragment-retries", "infinite", "--sleep-interval", "3", "--progress"])
-        
-        # YouTube 现在需要远程 JS 挑战求解器才能获取视频格式
-        lowered_url = url.lower()
-        if "youtube.com" in lowered_url or "youtu.be" in lowered_url:
-            cmd.extend(["--remote-components", "ejs:github"])
-        
-        if force:
-            # 强制覆盖已有文件，确保重试真正重新下载
-            cmd.extend(["--force-overwrites", "--no-continue"])
-        
+            args.extend(["--cookies-from-browser", "chrome"])
+
+        # 指定 ffmpeg 位置（合并音视频、转换字幕都依赖它）
+        if self.ffmpeg_exe and "--ffmpeg-location" in self.ytdlp_options:
+            args.extend(["--ffmpeg-location", self.ffmpeg_exe])
+
+        # YouTube 的 JS 挑战求解：优先使用本地 deno，参数随 yt-dlp 版本变化
+        if self.is_youtube_url(url):
+            if self.deno_exe and "--js-runtimes" in self.ytdlp_options:
+                args.extend(["--js-runtimes", f"deno:{self.deno_exe}"])
+            elif "--remote-components" in self.ytdlp_options:
+                # 老版本 yt-dlp 需要从远端获取 EJS 脚本
+                args.extend(["--remote-components", "ejs:github"])
+
         if self.config_manager.get("legacy_server_connect", False):
-            cmd.extend(["--legacy-server-connect"])
-        
+            args.append("--legacy-server-connect")
         if self.config_manager.get("no_check_certificates", False):
-            cmd.extend(["--no-check-certificates"])
-        
-        if no_playlist:
-            # 只下载当前视频，不下载播放列表
-            cmd.extend(["--no-playlist"])
-            self.after(0, lambda msg="检测到视频列表参数，仅下载当前视频": self.log(msg))
-        
-        save_dir = self.config_manager.get("save_dir", os.getcwd())
-        # 限制标题长度，避免日文/中文等长标题导致文件名超出文件系统限制
-        output_template = os.path.join(save_dir, "%(title).80s.%(ext)s")
-        cmd.extend(["-o", output_template])
-        
-        if checks.get("video"):
-            cmd.extend(["--format", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"])
-            cmd.extend(["--merge-output-format", "mp4"])
-            if self.config_manager.get("add_metadata", False):
-                cmd.extend(["--add-metadata"])
-        
-        if checks.get("cover"):
-            cmd.extend(["--write-thumbnail", "--convert-thumbnails", "jpg"])
-        
-        has_subs = checks.get("srt") or checks.get("vtt")
-        if has_subs:
-            # Bilibili 等站点使用不同的字幕语言代码与格式，需要转换
-            is_bilibili = any(host in url.lower() for host in ["bilibili.com", "b23.tv"])
-            actual_sub_langs = map_sub_langs_for_url(url, sub_langs)
-            if not actual_sub_langs:
-                actual_sub_langs = ["en", "zh-Hans"]
-            cmd.extend(["--write-subs", "--write-auto-subs", "--sub-langs", ",".join(actual_sub_langs)])
-            if is_bilibili:
-                # Bilibili 原生字幕多为 JSON，下载后转换为目标格式
-                if checks.get("srt"):
-                    cmd.extend(["--sub-format", "json/best", "--convert-subs", "srt"])
-                elif checks.get("vtt"):
-                    cmd.extend(["--sub-format", "json/best", "--convert-subs", "vtt"])
-            else:
-                if checks.get("srt") and checks.get("vtt"):
-                    cmd.extend(["--sub-format", "srt/vtt/best"])
-                elif checks.get("srt"):
-                    cmd.extend(["--sub-format", "srt/vtt/json/best", "--convert-subs", "srt"])
-                elif checks.get("vtt"):
-                    cmd.extend(["--sub-format", "srt/vtt/json/best", "--convert-subs", "vtt"])
-        
-        if checks.get("audio"):
-            cmd.extend(["--extract-audio", "--audio-format", "mp3"])
-        
-        if not checks.get("video") and not checks.get("audio"):
-            cmd.extend(["--skip-download"])
-        
-        cmd.append(url)
-        
-        # 记录执行的命令
-        self.after(0, lambda msg=f"执行命令: {' '.join(cmd)}": self.log(msg))
-        self.write_download_log(f"\n{'='*60}\nURL: {url}\n命令: {' '.join(cmd)}\n{'='*60}\n")
-        
-        # 记录下载前目录中的字幕文件，用于判断本次是否实际下载了字幕
-        sub_only = has_subs and not checks.get("video") and not checks.get("audio") and not checks.get("cover")
-        sub_files_before = set()
-        if sub_only:
-            try:
-                sub_files_before = set(Path(save_dir).glob("*.srt")) | set(Path(save_dir).glob("*.vtt"))
-            except:
-                pass
-        
+            args.append("--no-check-certificates")
+
+        return args
+
+    def check_url_type(self, url):
+        """检测 URL 类型，返回 (类型, 标题, 元数据)
+
+        类型为 'video'、'live'、'list' 或 'unknown'；元数据在检测成功时为
+        --dump-json 的结果（用于解析可用字幕），失败时为 None。
+        """
+        lowered = url.lower()
+
+        # 明确的播放列表/频道页面直接判定为列表
+        if any(k in lowered for k in ["playlist?", "/channel/", "/c/", "/user/", "/@"]):
+            return "list", "", None
+
+        # watch 页面但包含播放列表参数（YouTube Mix / 播放列表）也判定为列表
+        if "list=" in lowered or "start_radio" in lowered:
+            return "list", "", None
+
         try:
-            self.current_process = subprocess.Popen(
+            # 常规检测（单视频）
+            cmd = [self.yt_dlp_exe, "--dump-json", "--no-warnings", *self._base_args(url), url]
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+            if result.returncode != 0:
+                return "unknown", "", None
+
+            lines = [l for l in result.stdout.strip().split('\n') if l.strip()]
+            if not lines:
+                return "unknown", "", None
+
+            data = json.loads(lines[0])
+
+            # 检测直播
+            if data.get("is_live") or data.get("live_status") == "is_live":
+                return "live", data.get("title", ""), data
+
+            # 检测播放列表/频道
+            if data.get("_type") == "playlist" or data.get("playlist_count", 0) > 1 or "entries" in data:
+                return "list", data.get("title", ""), data
+
+            return "video", data.get("title", ""), data
+        except Exception:
+            return "unknown", "", None
+
+    def _subtitle_snapshot(self, save_dir):
+        """记录目录中字幕文件的修改时间，用于判断本次是否写入了字幕"""
+        snapshot = {}
+        try:
+            for ext in self.SUBTITLE_EXTS:
+                for path in Path(save_dir).glob(f"*{ext}"):
+                    try:
+                        snapshot[path] = path.stat().st_mtime
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+        return snapshot
+
+    @staticmethod
+    def _changed_subtitles(before, after):
+        """返回新增或被重新写入的字幕文件"""
+        return [path for path, mtime in after.items() if before.get(path) != mtime]
+
+    def _inline_subtitle_format_args(self, url, checks):
+        """随视频一起下载字幕时使用的格式参数"""
+        is_bilibili = any(host in url.lower() for host in ["bilibili.com", "b23.tv"])
+        args = []
+        if is_bilibili:
+            # Bilibili 原生字幕多为 JSON，下载后转换为目标格式
+            if checks.get("srt"):
+                args.extend(["--sub-format", "json/best", "--convert-subs", "srt"])
+            elif checks.get("vtt"):
+                args.extend(["--sub-format", "json/best", "--convert-subs", "vtt"])
+            return args
+
+        if checks.get("srt") and checks.get("vtt"):
+            args.extend(["--sub-format", "srt/vtt/json/best"])
+        elif checks.get("srt"):
+            args.extend(["--sub-format", "srt/vtt/json/best", "--convert-subs", "srt"])
+        elif checks.get("vtt"):
+            args.extend(["--sub-format", "srt/vtt/json/best", "--convert-subs", "vtt"])
+        return args
+
+    def _run_ytdlp(self, cmd, title=None):
+        """执行 yt-dlp 并实时输出日志，返回执行结果"""
+        self.after(0, lambda msg=f"执行命令: {' '.join(cmd)}": self.log(msg))
+        self.write_download_log(f"\n{'='*60}\n命令: {' '.join(cmd)}\n{'='*60}\n")
+
+        state = {"title": title, "output": [], "terminated": False, "returncode": None, "error": None}
+        process = None
+        try:
+            process = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -1736,68 +1592,277 @@ class ProgressWindow(tk.Toplevel):
                 bufsize=1,
                 universal_newlines=True
             )
-            
-            title = None
-            sub_downloaded = False
-            terminated = False
-            for line in self.current_process.stdout:
+            self.current_process = process
+
+            for line in process.stdout:
                 if not self.running or self.skip_current:
-                    terminated = True
-                    self._cleanup_process(self.current_process, timeout=3)
+                    state["terminated"] = True
+                    self._cleanup_process(process, timeout=3)
                     break
                 line = line.rstrip()
                 self.write_download_log(line)
                 if not line:
                     continue
-                
-                # 进度行更新到底部标签，不写入日志
-                if "[download]" in line and ("%" in line or "at " in line):
+
+                state["output"].append(line)
+                if len(state["output"]) > 300:
+                    del state["output"][:-300]
+
+                # 进度行只更新底部标签，不写入日志
+                if "[download]" in line and ("%" in line or " at " in line):
                     progress = line.replace("[download]", "").strip()
                     self.after(0, lambda msg=progress: self.progress_label.config(text=msg))
-                elif "[download] Destination:" in line:
-                    filename = line.split("[download] Destination:")[-1].strip()
-                    title = os.path.splitext(os.path.basename(filename))[0]
-                    if filename.endswith(('.srt', '.vtt')):
-                        sub_downloaded = True
+                    continue
+
+                if "Destination:" in line or "subtitles to:" in line:
+                    filename = re.split(r"(?:Destination:|subtitles to:)", line, maxsplit=1)[-1].strip()
+                    if not filename.lower().endswith(self.SUBTITLE_EXTS):
+                        state["title"] = os.path.splitext(os.path.basename(filename))[0]
                     self.after(0, lambda msg=line: self.log(msg))
                 elif "Already downloaded" in line:
                     match = re.search(r"Already downloaded.*?['\"](.+?)['\"]", line)
                     if match:
                         filename = match.group(1)
-                        title = os.path.splitext(os.path.basename(filename))[0]
-                        if filename.endswith(('.srt', '.vtt')):
-                            sub_downloaded = True
+                        if not filename.lower().endswith(self.SUBTITLE_EXTS):
+                            state["title"] = os.path.splitext(os.path.basename(filename))[0]
                     self.after(0, lambda msg=line: self.log(msg))
                 elif "WARNING" in line:
                     self.after(0, lambda msg=line: self.log(msg, "warning"))
                 else:
                     self.after(0, lambda msg=line: self.log(msg))
-            
-            if not terminated:
-                self._cleanup_process(self.current_process, timeout=10)
-            
-            if self.skip_current:
-                return {"success": False, "url": url, "title": title or "未知标题", "error": "用户终止当前下载项", "has_sub": has_subs}
-            
-            if not self.running:
-                return {"success": False, "url": url, "title": title or "未知标题", "error": "用户中止下载", "has_sub": has_subs}
-            
-            if self.current_process.returncode == 0:
-                if not title:
-                    title = self.find_latest_title(save_dir, sub_only=sub_only)
-                
-                # 如果只下载字幕，检查是否有新的字幕文件生成
-                if sub_only:
-                    found_sub = self.find_new_subtitle_files(save_dir, sub_files_before, title)
-                    if not found_sub:
-                        return {"success": False, "url": url, "title": title or "未知标题", "error": "未找到可下载的字幕", "has_sub": has_subs}
-                
-                return {"success": True, "url": url, "title": title or "未知标题", "has_sub": has_subs}
-            else:
-                return {"success": False, "url": url, "error": f"退出码: {self.current_process.returncode}", "has_sub": has_subs}
+
+            if not state["terminated"]:
+                self._cleanup_process(process, timeout=10)
+
+            state["returncode"] = process.returncode
         except Exception as e:
-            return {"success": False, "url": url, "error": str(e), "has_sub": has_subs}
-    
+            state["returncode"] = None
+            state["error"] = str(e)
+            state["output"].append(str(e))
+        finally:
+            if self.current_process is process:
+                self.current_process = None
+        return state
+
+    def download_subtitles(self, url, info, save_dir, plan, checks):
+        """按语言逐个下载字幕；遇到 429 限流时退避重试
+
+        相比把多个语言塞进同一条命令，逐个下载能显著降低 YouTube
+        字幕接口的 429 限流概率，并让单个语言失败不影响其他语言。
+        """
+        if not plan:
+            return False
+
+        target_fmt = "srt" if checks.get("srt") else "vtt"
+        is_bilibili = any(host in url.lower() for host in ["bilibili.com", "b23.tv"])
+        sub_format = "json/best" if is_bilibili else "srt/vtt/best"
+        output_template = os.path.join(save_dir, "%(title).80s.%(ext)s")
+
+        # 复用已解析的元数据，避免每种语言都重新提取一次视频信息
+        info_path = None
+        if info and "--load-info-json" in self.ytdlp_options:
+            try:
+                handle = tempfile.NamedTemporaryFile(
+                    mode="w", suffix=".json", prefix="ytbdownall_", delete=False, encoding="utf-8"
+                )
+                json.dump(info, handle, ensure_ascii=False)
+                handle.close()
+                info_path = handle.name
+            except Exception:
+                info_path = None
+
+        any_success = False
+        try:
+            for entry in plan:
+                if not self.running or self.skip_current:
+                    break
+
+                label = f"{entry['requested']} → {entry['key']}（{'自动' if entry['auto'] else '手动'}）"
+                for attempt in range(4):
+                    if not self.running or self.skip_current:
+                        break
+
+                    before = self._subtitle_snapshot(save_dir)
+
+                    cmd = [self.yt_dlp_exe, "--skip-download", "-o", output_template]
+                    if info_path:
+                        cmd.extend(["--load-info-json", info_path])
+                    cmd.append("--write-auto-subs" if entry["auto"] else "--write-subs")
+                    cmd.extend(["--sub-langs", entry["key"], "--sub-format", sub_format])
+                    cmd.extend(["--convert-subs", target_fmt])
+                    # 降低被 YouTube 字幕接口限流（429）的概率
+                    if "--sleep-subtitles" in self.ytdlp_options:
+                        cmd.extend(["--sleep-subtitles", "2"])
+                    if "--retries" in self.ytdlp_options:
+                        cmd.extend(["--retries", "5"])
+                    if "--retry-sleep" in self.ytdlp_options:
+                        cmd.extend(["--retry-sleep", "5"])
+                    cmd.extend(self._base_args(url))
+                    cmd.append(url)
+
+                    self.after(0, lambda msg=f"下载字幕: {label}": self.log(msg))
+                    result = self._run_ytdlp(cmd)
+
+                    changed = self._changed_subtitles(before, self._subtitle_snapshot(save_dir))
+                    if changed:
+                        any_success = True
+                        self.after(0, lambda msg=f"✓ 字幕已下载: {label}": self.log(msg, "success"))
+                        break
+
+                    if result.get("terminated"):
+                        break
+
+                    output = "\n".join(result.get("output") or [])
+                    limited = "429" in output or "Too Many Requests" in output
+                    if limited and attempt < 3:
+                        wait = (5, 15, 30)[attempt]
+                        self.after(0, lambda w=wait: self.log(f"字幕请求被限流（429），{w} 秒后重试...", "warning"))
+                        time.sleep(wait)
+                        continue
+
+                    if "no subtitles" in output.lower():
+                        self.after(0, lambda msg=f"字幕不可用: {label}": self.log(msg, "warning"))
+                    else:
+                        self.after(0, lambda msg=f"✗ 字幕下载失败: {label}": self.log(msg, "warning"))
+                    break
+        finally:
+            if info_path:
+                try:
+                    os.unlink(info_path)
+                except OSError:
+                    pass
+
+        if not any_success:
+            self.after(0, lambda: self.log("本次未下载到任何字幕文件", "warning"))
+        return any_success
+
+    def download_item(self, item, force=False):
+        url = item['url']
+        checks = item['checks']
+        sub_langs = item.get('sub_langs', ['en', 'zh-Hans'])
+
+        # 检测 URL 类型
+        self.after(0, lambda msg=f"检测 URL 类型: {url}": self.log(msg))
+        url_type, title, info = self.check_url_type(url)
+        self.after(0, lambda msg=f"URL 类型检测结果: {url_type}": self.log(msg))
+
+        # 检测到直播时跳过
+        if url_type == "live" and self.config_manager.get("skip_live", True):
+            return {"success": False, "url": url, "title": title or "未知标题", "error": "检测到直播，已跳过", "has_sub": False, "skipped": True, "live": True}
+
+        # 如果是不下载视频列表模式且 URL 是列表，则只下载当前视频
+        no_playlist = (url_type == "list" and self.config_manager.get("skip_video_lists", True))
+
+        cmd = [self.yt_dlp_exe,
+               "--retries", "infinite", "--fragment-retries", "infinite",
+               "--sleep-interval", "3", "--progress",
+               *self._base_args(url)]
+
+        if force:
+            # 强制覆盖已有文件，确保重试真正重新下载
+            cmd.extend(["--force-overwrites", "--no-continue"])
+
+        if no_playlist:
+            # 只下载当前视频，不下载播放列表
+            cmd.extend(["--no-playlist"])
+            self.after(0, lambda msg="检测到视频列表参数，仅下载当前视频": self.log(msg))
+
+        save_dir = self.config_manager.get("save_dir", os.getcwd())
+        # 限制标题长度，避免日文/中文等长标题导致文件名超出文件系统限制
+        output_template = os.path.join(save_dir, "%(title).80s.%(ext)s")
+        cmd.extend(["-o", output_template])
+
+        if checks.get("video"):
+            cmd.extend(["--format", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"])
+            cmd.extend(["--merge-output-format", "mp4"])
+            if self.config_manager.get("add_metadata", False):
+                cmd.extend(["--add-metadata"])
+
+        if checks.get("cover"):
+            cmd.extend(["--write-thumbnail", "--convert-thumbnails", "jpg"])
+
+        if checks.get("audio"):
+            cmd.extend(["--extract-audio", "--audio-format", "mp3"])
+
+        if not checks.get("video") and not checks.get("audio"):
+            cmd.extend(["--skip-download"])
+
+        has_subs = bool(checks.get("srt") or checks.get("vtt"))
+        sub_only = has_subs and not checks.get("video") and not checks.get("audio") and not checks.get("cover")
+
+        # 根据元数据解析实际存在的字幕轨道（支持自动翻译字幕）
+        sub_plan = []
+        separate_subs = False
+        if has_subs:
+            if info is None and self.looks_like_single_video(url):
+                # 带播放列表参数时 check_url_type 不会返回元数据，这里单独获取当前视频的字幕信息
+                info = self.fetch_video_info(url, no_playlist=True)
+            requested_langs = map_sub_langs_for_url(url, sub_langs) or ["en", "zh-Hans"]
+            if info:
+                sub_plan, available_desc = build_subtitle_plan(requested_langs, info)
+                unmatched = describe_unmatched_langs(sub_plan, requested_langs)
+                if unmatched:
+                    self.after(0, lambda msg=f"以下字幕语言不可用，已跳过: {', '.join(unmatched)}": self.log(msg, "warning"))
+                if sub_plan:
+                    detail = ", ".join(
+                        f"{p['requested']} → {p['key']}（{'自动' if p['auto'] else '手动'}）" for p in sub_plan)
+                    self.after(0, lambda msg=f"字幕语言解析: {detail}": self.log(msg))
+                else:
+                    reason = f"未找到匹配的字幕（可用 {available_desc}）" if available_desc else "该视频没有可用字幕"
+                    self.after(0, lambda msg=reason: self.log(msg, "warning"))
+                    if sub_only:
+                        return {"success": False, "url": url, "title": title or "未知标题",
+                                "error": reason, "has_sub": False}
+                # 只在 yt-dlp 支持时使用独立的字幕下载流程
+                separate_subs = bool(sub_plan) and "--load-info-json" in self.ytdlp_options
+
+            if not separate_subs:
+                # 无元数据或旧版 yt-dlp：随视频一起下载字幕
+                cmd.extend(["--write-subs", "--write-auto-subs", "--sub-langs", ",".join(requested_langs)])
+                cmd.extend(self._inline_subtitle_format_args(url, checks))
+
+        cmd.append(url)
+
+        sub_snapshot = self._subtitle_snapshot(save_dir) if has_subs else {}
+
+        result = self._run_ytdlp(cmd, title=title)
+        title = result.get("title") or title
+
+        if result.get("terminated"):
+            if self.skip_current:
+                return {"success": False, "url": url, "title": title or "未知标题", "error": "用户终止当前下载项", "has_sub": False}
+            return {"success": False, "url": url, "title": title or "未知标题", "error": "用户中止下载", "has_sub": False}
+
+        main_ok = result.get("returncode") == 0
+
+        if has_subs and separate_subs and self.running and not self.skip_current:
+            self.download_subtitles(url, info, save_dir, sub_plan, checks)
+
+        has_sub = False
+        if has_subs:
+            current = self._subtitle_snapshot(save_dir)
+            has_sub = bool(self._changed_subtitles(sub_snapshot, current))
+            # 文件已存在且未重写时，按标题匹配兜底
+            if not has_sub and title:
+                prefix = title[:40]
+                has_sub = any(path.name.startswith(prefix) for path in current)
+
+        if not main_ok:
+            error = result.get("error") or f"退出码: {result.get('returncode')}"
+            return {"success": False, "url": url, "title": title or "未知标题", "error": error, "has_sub": has_sub}
+
+        if has_subs and sub_only and not has_sub:
+            return {"success": False, "url": url, "title": title or "未知标题",
+                    "error": "未找到可下载的字幕", "has_sub": False}
+
+        if has_subs and not has_sub:
+            self.after(0, lambda msg="视频已下载，但未获得任何字幕文件": self.log(msg, "warning"))
+
+        if not title:
+            title = self.find_latest_title(save_dir, sub_only=sub_only)
+
+        return {"success": True, "url": url, "title": title or "未知标题", "has_sub": has_sub}
+
     def find_latest_title(self, save_dir, sub_only=False):
         """查找最近修改的文件标题"""
         try:
@@ -1814,23 +1879,6 @@ class ProgressWindow(tk.Toplevel):
         except:
             pass
         return None
-    
-    def find_new_subtitle_files(self, save_dir, sub_files_before, title):
-        """检查本次下载是否有新的字幕文件生成"""
-        try:
-            current_files = set(Path(save_dir).glob("*.srt")) | set(Path(save_dir).glob("*.vtt"))
-            new_files = current_files - sub_files_before
-            if new_files:
-                return True
-            # 如果没有新文件，但文件已存在且标题匹配，也算成功
-            if title and title != "未知标题":
-                for ext in ['*.srt', '*.vtt']:
-                    for f in current_files:
-                        if title in f.name:
-                            return True
-        except:
-            pass
-        return False
     
     def save_history(self):
         history_count = self.config_manager.get("history_count", 1)
@@ -1911,7 +1959,7 @@ class ProgressWindow(tk.Toplevel):
             err_msg = f"重试线程发生未处理异常: {e}\n{traceback.format_exc()}"
             print(err_msg)
             self.after(0, lambda msg=err_msg: self.log(msg, "error"))
-            self.after(0, lambda: messagebox.showerror("错误", f"重试过程中发生错误:\n{e}\n\n请查看日志或终端输出获取详细信息。", parent=self))
+            self.after(0, lambda msg=str(e): messagebox.showerror("错误", f"重试过程中发生错误:\n{msg}\n\n请查看日志或终端输出获取详细信息。", parent=self))
         finally:
             # 重试结束（无论成功/失败/异常）后再次禁用中止相关按钮
             self.after(0, lambda: self.abort_btn.config(state=tk.DISABLED))
@@ -2169,15 +2217,11 @@ class MainApplication(tk.Tk):
 
         # 设置全局异常钩子，记录主线程未处理异常
         self._setup_global_exception_hook()
-        
-        if not CONFIG_FILE.exists():
-            self.show_first_run_wizard()
-        
+
         self.create_widgets()
     
     def _setup_global_exception_hook(self):
         """设置全局异常钩子，用于捕获并记录未处理异常"""
-        config_manager = self.config_manager
         original_hook = sys.excepthook
         
         def exception_hook(exc_type, exc_value, exc_traceback):
@@ -2201,10 +2245,6 @@ class MainApplication(tk.Tk):
         print(err_msg, file=sys.stderr)
         # 调用默认处理
         super().report_callback_exception(exc_type, exc_value, exc_traceback)
-    
-    def show_first_run_wizard(self):
-        wizard = FirstRunWizard(self, self.config_manager)
-        self.wait_window(wizard)
     
     def create_widgets(self):
         main_frame = ttk.Frame(self, padding=10)
